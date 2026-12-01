@@ -1,10 +1,21 @@
 name: Release
 
-# Builds the AzureSignTool .NET tool (and the AzureSign.Core library) and attaches
-# the .nupkg files to the GitHub release that triggered the run.
+# Builds the AzureSignTool .NET tool (and the AzureSign.Core library), signs them with
+# the Keytos code-signing certificate, and attaches the .nupkg files to the GitHub
+# release that triggered the run.
+#
+# Signing uses the same Key Vault and certificate as SSHMan and EZCAClient
+# (codesigningkeytos / globalsign). The freshly built tool signs itself:
+#   1. AzureSign.Core.dll and AzureSignTool.dll get an Authenticode signature before packing.
+#   2. The .nupkg files get a NuGet author signature.
+#
+# Required secret (put it in the "code-signing" environment so only this workflow sees it):
+#   CODE_SIGNING_AZURE_CREDENTIALS - Service principal JSON for azure/login (same as
+#                                    EZCAClient's) with get-certificate and sign
+#                                    access to the signing Key Vault.
 #
 # Other Keytos repositories (e.g. EZCAClient) download AzureSignTool.<version>.nupkg
-# from the release and install it with:
+# from the release, verify it was signed by that certificate, and install it with:
 #   dotnet tool install --global AzureSignTool --version <version> --add-source <dir>
 #
 # The package version comes from the release tag via MinVer, so tag releases as
@@ -21,8 +32,19 @@ permissions:
 jobs:
   release:
     runs-on: windows-latest
+    environment: code-signing
     permissions:
       contents: write # upload release assets
+
+    defaults:
+      run:
+        shell: pwsh
+
+    env:
+      SIGNING_AKV: https://codesigningkeytos.vault.azure.net/
+      SIGNING_CERT_NAME: globalsign
+      TIMESTAMPER: http://timestamp.digicert.com
+
     steps:
     - uses: actions/checkout@v7
       name: Checkout
@@ -36,26 +58,88 @@ jobs:
     - name: Test
       run: dotnet test
 
-    - name: Pack
-      shell: bash
+    - name: Build
       run: |
-        dotnet pack -c Release -o out src/AzureSign.Core/AzureSign.Core.csproj
-        dotnet pack -c Release -o out src/AzureSignTool/AzureSignTool.csproj
+        dotnet build -c Release src/AzureSign.Core/AzureSign.Core.csproj
+        if ($LASTEXITCODE -ne 0) { throw 'Building AzureSign.Core failed.' }
+        dotnet build -c Release src/AzureSignTool/AzureSignTool.csproj
+        if ($LASTEXITCODE -ne 0) { throw 'Building AzureSignTool failed.' }
+
+    - name: Authenticate with Azure
+      uses: azure/login@v2
+      with:
+        creds: ${{ secrets.CODE_SIGNING_AZURE_CREDENTIALS }}
+
+    # Run the tool from a copy of its build output: Windows locks loaded DLLs, so the
+    # running tool could not sign its own files in place.
+    - name: Stage signer
+      run: |
+        $signerDir = Join-Path $env:RUNNER_TEMP 'azuresigntool'
+        Copy-Item -Path src/AzureSignTool/bin/Release/net11.0 -Destination $signerDir -Recurse
+        "SIGNER=$(Join-Path $signerDir 'AzureSignTool.dll')" >> $env:GITHUB_ENV
+
+    # dotnet pack takes AzureSignTool.dll from obj/ (the tool package publishes from the
+    # intermediate assembly) and AzureSign.Core.dll from bin/, so sign both copies.
+    - name: Sign assemblies
+      run: |
+        $files = Get-ChildItem -Path src/*/bin/Release, src/*/obj/Release -Recurse -Include AzureSign.Core.dll, AzureSignTool.dll |
+          Where-Object { $_.FullName -notmatch '[\\/](ref|refint)[\\/]' }
+        if (-not $files) { throw 'No assemblies found to sign.' }
+        $files.FullName | ForEach-Object { Write-Host "Signing $_" }
+        $token = az account get-access-token --resource https://vault.azure.net --query accessToken -o tsv
+        Write-Host "::add-mask::$token"
+        dotnet $env:SIGNER sign -kvu $env:SIGNING_AKV -kvc $env:SIGNING_CERT_NAME -kva $token `
+          -fd sha256 -tr $env:TIMESTAMPER -td sha256 -d "AzureSignTool" @($files.FullName)
+        if ($LASTEXITCODE -ne 0) { throw "Signing assemblies failed ($LASTEXITCODE)." }
+
+    - name: Pack
+      run: |
+        dotnet pack -c Release --no-build -o out src/AzureSign.Core/AzureSign.Core.csproj
+        if ($LASTEXITCODE -ne 0) { throw 'Packing AzureSign.Core failed.' }
+        dotnet pack -c Release --no-build -o out src/AzureSignTool/AzureSignTool.csproj
+        if ($LASTEXITCODE -ne 0) { throw 'Packing AzureSignTool failed.' }
 
     - name: Check package version matches tag
-      shell: bash
       env:
         TAG: ${{ github.event.release.tag_name }}
       run: |
-        expected="AzureSignTool.${TAG#v}.nupkg"
-        if [ ! -f "out/$expected" ]; then
-          echo "::error::Expected out/$expected but found: $(ls out)"
-          exit 1
-        fi
+        $expected = "out/AzureSignTool.$($env:TAG -replace '^v', '').nupkg"
+        if (-not (Test-Path $expected)) {
+          throw "Expected $expected but found: $((Get-ChildItem out).Name -join ', ')"
+        }
+
+    - name: Sign packages
+      run: |
+        $packages = (Get-ChildItem out -Filter *.nupkg).FullName
+        $token = az account get-access-token --resource https://vault.azure.net --query accessToken -o tsv
+        Write-Host "::add-mask::$token"
+        dotnet $env:SIGNER sign -kvu $env:SIGNING_AKV -kvc $env:SIGNING_CERT_NAME -kva $token `
+          -fd sha256 -tr $env:TIMESTAMPER -td sha256 @packages
+        if ($LASTEXITCODE -ne 0) { throw "Signing packages failed ($LASTEXITCODE)." }
+
+    - name: Verify signatures
+      run: |
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        foreach ($package in Get-ChildItem out -Filter *.nupkg) {
+          dotnet nuget verify --all $package.FullName
+          if ($LASTEXITCODE -ne 0) { throw "$($package.Name): NuGet signature verification failed." }
+
+          # Expand-Archive only accepts .zip file names, so extract the .nupkg directly.
+          $extractDir = Join-Path $env:RUNNER_TEMP "verify/$($package.BaseName)"
+          [System.IO.Compression.ZipFile]::ExtractToDirectory($package.FullName, $extractDir, $true)
+          $ours = Get-ChildItem $extractDir -Recurse -Include AzureSign.Core.dll, AzureSignTool.dll
+          if (-not $ours) { throw "$($package.Name): no AzureSign assemblies found in the package." }
+          foreach ($dll in $ours) {
+            $signature = Get-AuthenticodeSignature $dll.FullName
+            Write-Host "$($package.Name): $($dll.FullName.Substring($extractDir.Length)) $($signature.Status) ($($signature.SignerCertificate.Subject))"
+            if ($signature.Status -ne 'Valid') { throw "$($dll.Name) in $($package.Name) is not Authenticode-signed." }
+          }
+        }
 
     - name: Upload packages to release
-      shell: bash
       env:
         GH_TOKEN: ${{ github.token }}
         TAG: ${{ github.event.release.tag_name }}
-      run: gh release upload "$TAG" out/*.nupkg --clobber --repo "$GITHUB_REPOSITORY"
+      run: |
+        gh release upload $env:TAG (Get-ChildItem out -Filter *.nupkg).FullName --clobber --repo $env:GITHUB_REPOSITORY
+        if ($LASTEXITCODE -ne 0) { throw 'Uploading packages to the release failed.' }
