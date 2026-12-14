@@ -69,6 +69,8 @@ jobs:
       uses: azure/login@v2
       with:
         creds: ${{ secrets.CODE_SIGNING_AZURE_CREDENTIALS }}
+        # The signing service principal only has Key Vault access, no subscription role.
+        allow-no-subscriptions: true
 
     # Run the tool from a copy of its build output: Windows locks loaded DLLs, so the
     # running tool could not sign its own files in place.
